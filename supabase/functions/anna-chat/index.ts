@@ -190,6 +190,18 @@ function rememberDahlKey(key: string | null) {
 
 
 let dahlExtrasOk: boolean | null = null;
+// v42 (local draft, Nov 27 2026): GLM-5.3-Flash always thinks, and with no reasoning_effort it runs at "max"
+// (model card / provider docs). Since v41 (to 7:07 AM ET Nov 27) it was tried 27 times, opened a stream 20
+// times and answered only twice: it reasoned 150-2,000 chars and was cut. Ask it for "low" effort. If Dahl
+// ever answers 400 to that, stop sending it (this flag) and re-send the same GLM try at once without it.
+// MiniMax keeps its own extras flag above.
+// v43 (local draft, Nov 27 2026, 9:55 PM ET): no AA03-only code path. The 5:55 PM ET AA03 "timeout" was the
+// same pattern: DeepSeek and MiniMax queued with no headers to 15 s, GLM opened at 0.9 s and reasoned 627
+// chars with no answer (sys_chars still 5417). Lilac's a425926 character-doc commits are not loaded by the
+// function or the live prompt. This GLM low-effort change is the local mitigation; a paid Dahl plan is still
+// the only fix for the 429s and the queue itself.
+const LOW_EFFORT_MODELS = new Set<string>(["zai-org/GLM-5.3-Flash"]);
+let lowEffortOk: boolean | null = null;
 
 const ATTEMPT_TIMEOUT_MS = 30_000; // per upstream call
 const TOTAL_BUDGET_MS = 38_000; // whole /chat request, both attempts included
@@ -470,6 +482,8 @@ async function tryOnce(apiKey: string, model: string, payload: Record<string, un
   const thinking = THINKING_MODELS.has(model);
   const body: Record<string, unknown> = { ...payload, model, max_tokens: thinking ? BASE_MAX_TOKENS : (model.includes("GLM") ? 700 : STREAM_MAX_TOKENS), stream: false };
   if (thinking && dahlExtrasOk !== false) Object.assign(body, { reasoning_split: true, reasoning_effort: "low" });
+  const sentEffort = !thinking && LOW_EFFORT_MODELS.has(model) && lowEffortOk !== false;
+  if (sentEffort) body.reasoning_effort = "low";
   let res: Response;
   try {
     res = await fetchDahlOnce(apiKey, body, timeoutMs);
@@ -479,8 +493,12 @@ async function tryOnce(apiKey: string, model: string, payload: Record<string, un
   if (res.status === 401 || res.status === 403) return { kind: "rejected" };
   const text = await res.text();
   if (res.status === 400 && thinking && dahlExtrasOk !== true) { dahlExtrasOk = false; return { kind: "retry", reason: "http_400_extras" }; }
+  // v42: unused path (live /chat only calls generate()); mirrors the GLM effort flag the same way as the
+  // MiniMax extras flag above: a 400 turns it off and the caller's retry goes out without it.
+  if (res.status === 400 && sentEffort) { lowEffortOk = false; return { kind: "retry", reason: "http_400_effort" }; }
   if (res.ok) {
     if (thinking && dahlExtrasOk === null) dahlExtrasOk = true;
+    if (sentEffort && lowEffortOk === null) lowEffortOk = true;
     let data: Record<string, unknown> | null = null;
     try { data = JSON.parse(text); } catch { /* ignore */ }
     const { content, finish } = extractContent(data);
@@ -566,7 +584,14 @@ const FIRST_TOKEN_DEADLINE_MS = 12_000;
 const OPEN_STREAM_DEADLINE_MS = 15_000;
 const LAST_LAUNCH_MARGIN_MS = 3_000; // a try started later than this before the deadline can't answer in time
 const STALL_MS = 12_000;
-const MAX_LAUNCHES = 4;
+// v44 (local draft, Nov 28 2026): allow a second try for every model. At 6:57 AM ET Nov 28, AA01 got
+// three 429s in 0.4 s, used the 4th (and last) slot on DeepSeek's cool-retry at 6.3 s, then gave up at
+// 6.4 s even though MiniMax's rest had just ended and GLM's had 0.5 s left, with ~5.6 s of the 12 s
+// budget still available. 6 = two rounds of the three-model chain, still before lastStart (9 s).
+// On that live 3-model 429 path (~6 s rest), a third start per model does not fit: the second rest
+// lasts past 12 s. A 2-model 503 path (~4 s rest) can still squeeze in a third DeepSeek start just
+// before 9 s. v43 / v41 keep MAX_LAUNCHES = 4.
+const MAX_LAUNCHES = 6;
 const FIRST_EMIT_MIN_WORDS = 6;
 const COOL_DEFAULT_MS = 4_000; // 429 without Retry-After
 const COOL_MIN_MS = 1_500;
@@ -589,7 +614,9 @@ function rateInfo(res: Response, bodyText: string): Record<string, unknown> {
   return { status: res.status, headers: h, body: snip };
 }
 
-type GenResult = { content: string; model: string | null; attempts: number; fallback: boolean; reason: string | null; ttft: number | null; ms: number };
+// v42: "ended" says what ended a fallback (deadline_12s, deadline_15s, extend_end, no_tries_left, rejected_key);
+// "reason" stays the last upstream failure, which can be an early 429 even when the cut-off ended the chat.
+type GenResult = { content: string; model: string | null; attempts: number; fallback: boolean; reason: string | null; ttft: number | null; ms: number; ended?: string };
 
 class ThinkFilter {
   private buf = "";
@@ -658,7 +685,7 @@ async function generate(
 ): Promise<GenResult> {
   const t0 = Date.now();
   console.log(JSON.stringify({ ev: "gen_start", agent, sys_chars: messages[0]?.content.length ?? 0, turns: messages.length - 1 }));
-  let attempts = 0, lastReason: string | null = null;
+  let attempts = 0, lastReason: string | null = null, endedBy = "";
   type Cand = { model: string; ctrl: AbortController; iter?: AsyncGenerator<string>; filter: ThinkFilter; first?: string };
   const cands: Cand[] = [];
   // v36 (Nov 19 2026): one model at a time, no hammering. A model that answers 429 rests for its Retry-After
@@ -671,8 +698,9 @@ async function generate(
     const deadline = t0 + FIRST_TOKEN_DEADLINE_MS;
     const timers: ReturnType<typeof setTimeout>[] = [];
     let wake: ReturnType<typeof setTimeout> | null = null;
-    const finish = (c: Cand | null) => {
+    const finish = (c: Cand | null, by = "answer") => {
       if (settled) return;
+      endedBy = by;
       settled = true; timers.forEach(clearTimeout); if (wake) clearTimeout(wake); resolve(c);
     };
     const openStreams = new Set<Cand>();
@@ -680,10 +708,10 @@ async function generate(
     const slowInFlight = () => [...inflight].some((m) => THINKING_MODELS.has(m));
     timers.push(setTimeout(() => {
       const slowQueued = slowInFlight();
-      if (openStreams.size === 0 && !slowQueued) return finish(null);
+      if (openStreams.size === 0 && !slowQueued) return finish(null, "deadline_12s");
       extended = true;
       console.log(JSON.stringify({ ev: "deadline_extend", agent, open: openStreams.size, slow_queued: slowQueued, to_ms: OPEN_STREAM_DEADLINE_MS }));
-      timers.push(setTimeout(() => finish(null), OPEN_STREAM_DEADLINE_MS - FIRST_TOKEN_DEADLINE_MS));
+      timers.push(setTimeout(() => finish(null, "deadline_15s"), OPEN_STREAM_DEADLINE_MS - FIRST_TOKEN_DEADLINE_MS));
     }, FIRST_TOKEN_DEADLINE_MS));
     const coolUntil = new Map<string, number>();
     const inflight = new Set<string>();
@@ -706,11 +734,11 @@ async function generate(
           return armWake(at);
         }
       }
-      if (pending === 0) return finish(null); // nothing in flight and nothing can start in time: fall back now
+      if (pending === 0) return finish(null, "no_tries_left"); // nothing in flight and nothing can start in time: fall back now
       // In the 12-15 s extra wait, stop as soon as nothing it was waiting for is left (no open stream, no slow try).
       if (extended && openStreams.size === 0 && !slowInFlight()) {
         console.log(JSON.stringify({ ev: "deadline_extend_end", agent, ms: now - t0 }));
-        finish(null);
+        finish(null, "extend_end");
       }
     };
     const start = (model: string) => {
@@ -721,6 +749,8 @@ async function generate(
       const thinking = THINKING_MODELS.has(model);
       const body: Record<string, unknown> = { model, messages, temperature, stream: true, max_tokens: thinking ? BASE_MAX_TOKENS : STREAM_MAX_TOKENS, ...(STOP_OK.has(model) ? { stop: STOP_SEQUENCES } : {}) };
       if (thinking && dahlExtrasOk !== false) Object.assign(body, { reasoning_split: true, reasoning_effort: "low" });
+      const sentEffort = !thinking && LOW_EFFORT_MODELS.has(model) && lowEffortOk !== false;
+      if (sentEffort) body.reasoning_effort = "low";
       const startedAt = Date.now();
       timers.push(setTimeout(next, FIRST_TOKEN_MS)); // silent too long: let the other model start alongside
       const stats: StreamStats = { events: 0, reasoningChars: 0 };
@@ -728,11 +758,21 @@ async function generate(
       (async () => {
         let why: string | null = null;
         try {
-          const res = await fetch(DAHL_URL, {
+          const send = () => fetch(DAHL_URL, {
             method: "POST", signal: c.ctrl.signal,
             headers: { Authorization: `Bearer ${apiKey.trim()}`, "Content-Type": "application/json", Accept: "text/event-stream" },
             body: JSON.stringify(body),
           });
+          let res = await send();
+          if (res.status === 400 && sentEffort) {
+            // v42: Dahl refused reasoning_effort for GLM. Turn it off for good and re-send this same try at once,
+            // in the same slot: no rest, no extra launch, still cut by the 12/15 s timers (same abort signal).
+            lowEffortOk = false;
+            console.log(JSON.stringify({ ev: "effort_rejected", model, retried_in_place: true }));
+            try { await res.body?.cancel(); } catch { /* */ }
+            delete body.reasoning_effort;
+            res = await send();
+          }
           if (res.status === 401 || res.status === 403) { why = "rejected_key"; throw new Error("rejected"); }
           if (!res.ok || !res.body) {
             why = "http_" + res.status;
@@ -750,6 +790,7 @@ async function generate(
             }
             throw new Error(why);
           }
+          if (sentEffort && lowEffortOk === null) lowEffortOk = true;
           const ctype = res.headers.get("content-type") || "";
           if (!ctype.includes("text/event-stream")) {
             const data = await res.json().catch(() => null);
@@ -783,7 +824,7 @@ async function generate(
           openStreams.delete(c);
           console.log(JSON.stringify({ ev: "try_failed", model, reason: why, ms: Date.now() - t0, try_ms: Date.now() - startedAt, open_ms: openedAt, pre_events: stats.events, reasoning_chars: stats.reasoningChars }));
           if (settled) return;
-          if (why === "rejected_key") return finish(null);
+          if (why === "rejected_key") return finish(null, "rejected_key");
           next();
         }
       })();
@@ -792,7 +833,8 @@ async function generate(
   });
   for (const c of cands) if (c !== winner) { try { c.ctrl.abort(); } catch { /* */ } }
   if (!winner) {
-    return { content: FRIENDLY_RETRY[agent], model: null, attempts, fallback: true, reason: lastReason || "timeout", ttft: null, ms: Date.now() - t0 };
+    console.log(JSON.stringify({ ev: "gen_fallback", agent, attempts, reason: lastReason || "timeout", ended: endedBy, ms: Date.now() - t0 }));
+    return { content: FRIENDLY_RETRY[agent], model: null, attempts, fallback: true, reason: lastReason || "timeout", ttft: null, ms: Date.now() - t0, ended: endedBy };
   }
   const ttft = Date.now() - t0;
   let full = winner.first || "";
@@ -941,7 +983,7 @@ Deno.serve(async (req: Request) => {
         if (out.reason === "rejected_key") return json({ error: "rejected_key", message: "The chat key was rejected. Contact the owner.", ...agentMeta }, 401);
         return json({
           choices: [{ index: 0, message: { role: "assistant", content: out.content }, finish_reason: out.fallback ? "fallback" : "stop" }],
-          model: out.model, agent, ...agentMeta, attempts: out.attempts, fallback: out.fallback, reason: out.reason, ttft_ms: out.ttft, ms: out.ms,
+          model: out.model, agent, ...agentMeta, attempts: out.attempts, fallback: out.fallback, reason: out.reason, ...(out.ended && out.fallback ? { ended: out.ended } : {}), ttft_ms: out.ttft, ms: out.ms,
         }, 200);
       }
 
@@ -959,7 +1001,7 @@ Deno.serve(async (req: Request) => {
           if (out.reason === "rejected_key") {
             send("data: " + JSON.stringify({ error: "rejected_key", message: "The chat key was rejected. Contact the owner.", ...agentMeta }) + "\n\n");
           } else if (out.fallback) {
-            send("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: out.content }, finish_reason: "fallback" }], fallback: true, agent, ...agentMeta, attempts: out.attempts, reason: out.reason, ms: out.ms }) + "\n\n");
+            send("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: out.content }, finish_reason: "fallback" }], fallback: true, agent, ...agentMeta, attempts: out.attempts, reason: out.reason, ended: out.ended, ms: out.ms }) + "\n\n");
           } else {
             send("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: "" }, finish_reason: "stop" }], fallback: false, agent, ...agentMeta, model: out.model, attempts: out.attempts, ttft_ms: out.ttft, ms: out.ms }) + "\n\n");
           }
