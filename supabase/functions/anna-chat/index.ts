@@ -582,7 +582,12 @@ const FIRST_TOKEN_DEADLINE_MS = 12_000;
 // "Slow model" = any THINKING_MODELS entry (today only MiniMax); a new thinking model would get the same wait.
 // If that slow try fails during the extra wait and no stream is open, fall back right away (Rust review nit).
 const OPEN_STREAM_DEADLINE_MS = 15_000;
-const LAST_LAUNCH_MARGIN_MS = 3_000; // a try started later than this before the deadline can't answer in time
+// v45 (local draft, Dec 10 2026): 3_000 -> 2_000, so the last start is at 10 s, not 9 s. Live data: a rejected try comes
+// back in ~0.2 s, and an admitted GLM/DeepSeek stream opens within ~0.6-1.6 s and its first word ~0.5 s later, i.e. before
+// the 12 s cut-off (and an open stream is waited for up to 15 s anyway). A 429 at 3 s plus its capped 6 s rest ended at
+// 9.1-9.6 s and was always dropped by the old 9 s line (Dec 1 6:57 AM ET AA03; Dec 10 10:55 AM ET AA01's MiniMax retry
+// at 9.3 s). The honest fallback after an all-rejected storm is at most ~1 s later than in v44.
+const LAST_LAUNCH_MARGIN_MS = 2_000; // a try started later than this before the deadline can't answer in time
 const STALL_MS = 12_000;
 // v44 (local draft, Nov 28 2026): allow a second try for every model. At 6:57 AM ET Nov 28, AA01 got
 // three 429s in 0.4 s, used the 4th (and last) slot on DeepSeek's cool-retry at 6.3 s, then gave up at
@@ -591,7 +596,9 @@ const STALL_MS = 12_000;
 // On that live 3-model 429 path (~6 s rest), a third start per model does not fit: the second rest
 // lasts past 12 s. A 2-model 503 path (~4 s rest) can still squeeze in a third DeepSeek start just
 // before 9 s. v43 / v41 keep MAX_LAUNCHES = 4.
-const MAX_LAUNCHES = 6;
+// v45: 6 -> 8. Rests (4-6 s) now allow a start up to 10 s, so a model can be tried a third time on the 4 s (503) path;
+// the cap stays a safety net, not the thing that ends a chat (see the "rests_past_cutoff" label below).
+const MAX_LAUNCHES = 8;
 const FIRST_EMIT_MIN_WORDS = 6;
 const COOL_DEFAULT_MS = 4_000; // 429 without Retry-After
 const COOL_MIN_MS = 1_500;
@@ -614,7 +621,7 @@ function rateInfo(res: Response, bodyText: string): Record<string, unknown> {
   return { status: res.status, headers: h, body: snip };
 }
 
-// v42: "ended" says what ended a fallback (deadline_12s, deadline_15s, extend_end, no_tries_left, rejected_key);
+// v42: "ended" says what ended a fallback (deadline_12s, deadline_15s, extend_end, no_tries_left, rests_past_cutoff (v45), rejected_key);
 // "reason" stays the last upstream failure, which can be an early 429 even when the cut-off ended the chat.
 type GenResult = { content: string; model: string | null; attempts: number; fallback: boolean; reason: string | null; ttft: number | null; ms: number; ended?: string };
 
@@ -734,7 +741,9 @@ async function generate(
           return armWake(at);
         }
       }
-      if (pending === 0) return finish(null, "no_tries_left"); // nothing in flight and nothing can start in time: fall back now
+      // v45: say which it was. "no_tries_left" = the launch cap was spent; "rests_past_cutoff" = every model was still resting
+      // (429/503) past the last-start line (Dec 10 10:55 AM ET AA01 was this one, labelled no_tries_left by v44).
+      if (pending === 0) return finish(null, attempts >= MAX_LAUNCHES ? "no_tries_left" : "rests_past_cutoff"); // nothing in flight and nothing can start in time: fall back now
       // In the 12-15 s extra wait, stop as soon as nothing it was waiting for is left (no open stream, no slow try).
       if (extended && openStreams.size === 0 && !slowInFlight()) {
         console.log(JSON.stringify({ ev: "deadline_extend_end", agent, ms: now - t0 }));
